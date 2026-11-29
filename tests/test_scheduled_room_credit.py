@@ -5,6 +5,7 @@ import importlib
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from itertools import permutations
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
@@ -69,12 +70,59 @@ class ScheduledRoomCreditTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*self.tasks)
         self.tasks.clear()
 
-    async def finish(self, run, *, interrupted=False, stamp=0, **fields):
+    def set_record(self, stamp=0, **fields):
         record = {"timestamp": int(NOW.timestamp()) + stamp, "status": "Room cleaning",
                   "completed": True, "cleaned_area": "90 m²", **fields}
         self.robot.hass.states["sensor.test_cleaning_history"] = NS(attributes={"entry": record})
+
+    async def finish(self, run, *, interrupted=False, stamp=0, **fields):
+        self.set_record(stamp, **fields)
         await self.robot._finalize_run(run, NOW + timedelta(hours=1), record=self.robot._run_record(run),
                                        interrupted=interrupted)
+
+    async def replay_through_last_room(self, order):
+        self.robot.hass.states["sensor.test_cleaning_count"] = NS(state="10")
+        await self.dispatch()
+        await self.event(vacuum("cleaning", 1, completed=[order[-1]]))  # Stale at startup.
+        for index, room in enumerate(order):
+            await self.event(vacuum("cleaning", 2 + index, completed=order[:index], current_segment=room))
+            await self.event(NS(state=str(room)), "sensor.test_current_room")
+
+    async def finish_at_dock(self):
+        await self.event(vacuum("docked", 20, started=False, completed=None))
+        self.set_record()  # The run reports success, with no individual room results.
+        self.robot.hass.states["sensor.test_cleaning_count"] = NS(state="11")
+        await self.robot._check_active_run(NOW + timedelta(seconds=21), away_ok=True)
+        self.assertIsNone(self.tracker.active_run)
+
+    async def test_last_room_needs_completion_evidence_in_any_order(self):
+        for order in permutations((1, 2, 3)):
+            for confirmed in (False, True):
+                with self.subTest(order=order, confirmed=confirmed):
+                    self.make_engine()
+                    await self.replay_through_last_room(order)
+                    await self.event(vacuum("returning", 10, completed=order[:-1]))
+                    if confirmed:
+                        await self.event(vacuum("returning", 11, completed=order))
+                    await self.finish_at_dock()
+                    expected = order if confirmed else order[:-1]
+                    self.assertEqual(set(self.tracker.cleaned), set(map(str, expected)))
+                    self.assertEqual(self.tracker.last_run.get("unverified", []),
+                                     [] if confirmed else [str(order[-1])])
+                    self.assertEqual(self.tracker.unreachable, {})
+
+    async def test_late_skip_revokes_last_room_credit_in_any_order(self):
+        for order in permutations((1, 2, 3)):
+            with self.subTest(order=order):
+                self.make_engine()
+                await self.replay_through_last_room(order)
+                await self.event(vacuum("returning", 10, completed=order))
+                await self.event(vacuum("returning", 11, completed=None))
+                await self.event(vacuum("returning", 12, completed=None, skipped_segments=[order[-1]]))
+                await self.finish_at_dock()
+                self.assertEqual(set(self.tracker.cleaned), set(map(str, order[:-1])))
+                self.assertEqual(self.tracker.last_run["skipped"], [str(order[-1])])
+                self.assertEqual(self.tracker.unreachable, {str(order[-1]): 1})
 
     async def test_interrupted_final_delta_and_requeue(self):
         run = await self.dispatch()

@@ -67,22 +67,27 @@ def observe(run, old, new):
     ending = after.get("started") is not True
     if ending:
         job["phase"] = "ended"
-    if (before.get("started") is not True or old.state != "cleaning"
+    if (before.get("started") is not True or old.state not in ("cleaning", "returning")
             or new.state not in ("cleaning", "returning", "docked", "idle", "paused")
-            or any(attrs.get("mapping") or attrs.get("cruising") for attrs in (before, after))
-            or before.get("completed_segments") is None):
+            or (old.state == "returning" and new.state == "cleaning")
+            or any(attrs.get("mapping") or attrs.get("cruising") for attrs in (before, after))):
         return ending
-    prior = segment_ids(before["completed_segments"])
-    current = segment_ids(after.get("completed_segments"))
+    # The same job can publish its final room result while returning to the dock.
     skipped = segment_ids(after.get("skipped_segments"))
     blocked = segment_ids(after.get("blocked_segments"))
-    if None in (prior, current, skipped, blocked):
+    if skipped is None or blocked is None:
         return ending
+    # A missing previous list cannot establish new completions, but newer
+    # skip/block reports must still override previously collected evidence.
+    previous = before.get("completed_segments")
+    prior = segment_ids(previous) if previous is not None else None
+    current = segment_ids(after.get("completed_segments"))
+    newly_completed = current - prior if current is not None and prior is not None else set()
     targets = set(run["segments"])
     exclusions = set(job.get("excluded", ()))
     updated_exclusions = exclusions | ((skipped | blocked) & targets)
     rooms = set(job.get("rooms", ()))
-    updated_rooms = (rooms | ((current - prior) & targets)) - updated_exclusions
+    updated_rooms = (rooms | (newly_completed & targets)) - updated_exclusions
     if updated_exclusions == exclusions and updated_rooms == rooms:
         return ending
     job["excluded"] = sorted(updated_exclusions, key=int)
